@@ -144,7 +144,26 @@ impl Store {
             clock,
         };
         store.migrate()?;
+        store.seed_clock_floor()?;
         Ok(store)
+    }
+
+    /// Raises the clock's monotonic floor to the newest timestamp already in
+    /// the store, so writes after a restart, or after the clock offset is
+    /// corrected downward, never get a timestamp older than existing data.
+    fn seed_clock_floor(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        let max_ts: i64 = conn.query_row(
+            "SELECT MAX(m) FROM (
+                SELECT COALESCE(MAX(ts), 0) AS m FROM fact_log
+                UNION ALL SELECT COALESCE(MAX(updated_at), 0) FROM objects
+                UNION ALL SELECT COALESCE(MAX(updated_at), 0) FROM users
+            )",
+            [],
+            |row| row.get(0),
+        )?;
+        self.clock.observe(max_ts);
+        Ok(())
     }
 
     fn migrate(&self) -> Result<()> {
@@ -1036,6 +1055,9 @@ impl Store {
     /// the "mirror everything" behaviour the multi-site design wants.
     pub async fn apply_fact(&self, rec: &FactRecord) -> Result<()> {
         let ts = rec.ts;
+        // A later local write to the same key must get a newer timestamp than
+        // this remote one, even if the local clock is behind the remote clock.
+        self.clock.observe(ts);
         match &rec.fact {
             Fact::ObjectPut { bucket, key, blocks, size, etag } => {
                 let decoded: Vec<Vec<u8>> = blocks
@@ -1233,6 +1255,41 @@ mod tests {
         let before = b.get_cursor("site-a").await.unwrap();
         pump(&a, &b).await;
         assert_eq!(b.get_cursor("site-a").await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn store_seeds_clock_floor_from_existing_timestamps() {
+        // Data written with a clock 100 s ahead; a new clock with no offset over
+        // the same data must still issue later timestamps.
+        let dir = std::env::temp_dir().join(format!("ss-clock-floor-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let ahead = Arc::new(ClusterClock::new(100_000));
+        let s1 = Store::new(&dir, "site-a".to_string(), ahead).await.unwrap();
+        s1.insert_object("bk", 0, "k", vec![h(1)], 1, "e").await.unwrap();
+        drop(s1);
+
+        // The stored write is about 100 s ahead of system time, so the new
+        // clock must issue timestamps at least 90 s ahead of system time.
+        let fresh = Arc::new(ClusterClock::new(0));
+        let s2 = Store::new(&dir, "site-a".to_string(), fresh.clone()).await.unwrap();
+        assert!(fresh.now_micros() > ClusterClock::system_micros() + 90_000_000);
+        drop(s2);
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    #[tokio::test]
+    async fn local_write_after_applied_remote_fact_gets_newer_ts() {
+        // b's clock is 60 s ahead. After a applies b's put, a's delete must
+        // still win even though a's own clock is behind.
+        let a = store_with("site-a", 0).await;
+        let b = store_with("site-b", 60_000).await;
+
+        b.insert_object("bk", 0, "k", vec![h(1)], 1, "from-b").await.unwrap();
+        pump(&b, &a).await;
+        a.delete_object("bk", "k").await.unwrap();
+        pump(&a, &b).await;
+        assert!(a.get_object("bk", "k").await.unwrap().is_none());
+        assert!(b.get_object("bk", "k").await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -143,7 +143,14 @@ fn build_site_config(site: &SiteArgs, cluster_secret: String) -> anyhow::Result<
 
 #[derive(Serialize, Deserialize, Debug)]
 struct ClusterConfigResponse {
+    /// The responding node's cluster clock (system time plus its offset). Kept
+    /// for older nodes; clock sync now uses `system_time_micros`.
     cluster_time_micros: i64,
+    /// The responding node's system time with no offset applied. Nodes sync to
+    /// this value so they never follow another node's adjusted clock. `None`
+    /// from nodes that predate this field.
+    #[serde(default)]
+    system_time_micros: Option<i64>,
     /// The responding node's identity, so a joiner can register it as a peer.
     #[serde(default)]
     location_id: String,
@@ -277,26 +284,31 @@ async fn run_server(
     let clock_sync_config = config.clone();
     let clock_sync_key = noise_private_key.clone();
     let clock_sync_psk = psk;
+    // Every node syncs to one reference node (the lowest location id) and the
+    // reference keeps offset 0. Syncing first runs at startup, then every 5 min.
     tokio::spawn(async move {
         let interval = Duration::from_secs(300);
+        let local_id = clock_sync_config.storage.local_location_id.clone();
         loop {
-            tokio::time::sleep(interval).await;
             match clock_sync_db.get_peers().await {
-                Ok(peers) if !peers.is_empty() => {
-                    let peer = {
-                        use rand::seq::SliceRandom;
-                        peers.choose(&mut rand::thread_rng()).cloned()
-                    };
-                    if let Some((id, url)) = peer {
-                        match refresh_clock_offset(&url, &clock_sync_config, &clock_sync_clock, &clock_sync_key, &clock_sync_psk).await {
-                            Ok(_) => peer_link_ok(&id),
-                            Err(e) => peer_link_failed(&id, "clock sync", e),
+                Ok(peers) => {
+                    let reference = clock::reference_location(&local_id, peers.iter().map(|(id, _)| id.as_str())).to_string();
+                    if reference == local_id {
+                        let old = clock_sync_clock.get_offset();
+                        if old != 0 {
+                            info!("This node is the clock reference; resetting clock offset {}ms -> 0ms", old);
+                            clock_sync_clock.set_offset(0);
+                        }
+                    } else if let Some((id, url)) = peers.iter().find(|(id, _)| *id == reference) {
+                        match refresh_clock_offset(url, &clock_sync_config, &clock_sync_clock, &clock_sync_key, &clock_sync_psk).await {
+                            Ok(_) => peer_link_ok(id),
+                            Err(e) => peer_link_failed(id, "clock sync", e),
                         }
                     }
                 }
-                Ok(_) => {}
                 Err(e) => error!("Failed to fetch peers for clock sync: {}", e),
             }
+            tokio::time::sleep(interval).await;
         }
     });
 
@@ -383,7 +395,7 @@ async fn run_server(
     let mut service = S3ServiceBuilder::new((*backend).clone());
     service.set_auth(storage::ShardscapeAuth { db: Arc::clone(&db) });
     let s3 = service.build();
-    let s3_shared = Arc::new(s3.into_shared());
+    let s3_shared = Arc::new(s3);
 
     // --- Internal listener (Noise-encrypted) ---
     let internal_addr: SocketAddr = config.server.internal_bind_addr.parse()?;
@@ -485,6 +497,7 @@ async fn handle_internal_request(
     if req.uri().path() == "/internal/cluster/config" {
         let config_resp = ClusterConfigResponse {
             cluster_time_micros: clock.now_micros(),
+            system_time_micros: Some(clock::ClusterClock::system_micros()),
             location_id: backend.config.storage.local_location_id.clone(),
             advertise_addr: backend.config.server.advertise_addr.clone(),
         };
@@ -796,17 +809,20 @@ async fn refresh_clock_offset(
         psk,
     ).await?;
 
-    let local_now_micros = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_micros() as i64;
+    let local_now_micros = clock::ClusterClock::system_micros();
+    let Some(reference_system) = cluster_info.system_time_micros else {
+        // An older reference node only reports its adjusted clock. Following it
+        // is what caused offsets to grow, so keep the current offset.
+        return Ok(());
+    };
+    let offset_ms = clock::offset_toward(reference_system, rtt.as_micros() as i64, local_now_micros);
 
-    let adjusted_leader_time = cluster_info.cluster_time_micros + (rtt.as_micros() / 2) as i64;
-    let offset_micros = adjusted_leader_time - local_now_micros;
-    let offset_ms = offset_micros / 1000;
-
+    // Ignore changes within the measurement error (half the round trip) or
+    // under 10 ms, so network jitter does not move the clock.
+    let tolerance_ms = (rtt.as_millis() as i64 / 2).max(10);
     let old_offset = clock.get_offset();
-    if (offset_ms - old_offset).abs() > 10 {
-        info!("Updating clock offset: {}ms -> {}ms (drift detected)", old_offset, offset_ms);
+    if (offset_ms - old_offset).abs() > tolerance_ms {
+        info!("Updating clock offset: {}ms -> {}ms (RTT: {:?})", old_offset, offset_ms, rtt);
         clock.set_offset(offset_ms);
     }
 
@@ -835,12 +851,11 @@ async fn perform_join_handshake(
         psk,
     ).await?;
 
-    let local_now_micros = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_micros() as i64;
-    let adjusted_leader_time = cluster_info.cluster_time_micros + (rtt.as_micros() / 2) as i64;
-    let offset_micros = adjusted_leader_time - local_now_micros;
-    let offset_ms = offset_micros / 1000;
+    let local_now_micros = clock::ClusterClock::system_micros();
+    // Older peers only report their adjusted clock; use it for the initial
+    // offset in that case. The periodic sync corrects it toward the reference.
+    let peer_time = cluster_info.system_time_micros.unwrap_or(cluster_info.cluster_time_micros);
+    let offset_ms = clock::offset_toward(peer_time, rtt.as_micros() as i64, local_now_micros);
 
     info!("Clock offset calculated: {}ms (RTT: {:?})", offset_ms, rtt);
     clock.set_offset(offset_ms);

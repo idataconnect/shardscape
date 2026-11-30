@@ -1146,7 +1146,7 @@ impl S3 for StorageBackend {
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
 
         let output = PutObjectOutput{
-            e_tag: Some(format!("\"{}\"", etag)),
+            e_tag: Some(ETag::Strong(etag.clone())),
             ..Default::default()
         };
         Ok(S3Response::new(output))
@@ -1234,7 +1234,7 @@ impl S3 for StorageBackend {
             content_length: Some(content_length),
             content_range,
             accept_ranges: Some("bytes".to_string()),
-            e_tag: Some(format!("\"{}\"", etag)),
+            e_tag: Some(ETag::Strong(etag.clone())),
             last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
             ..Default::default()
         };
@@ -1359,7 +1359,7 @@ impl S3 for StorageBackend {
 
         let output = HeadObjectOutput{
             content_length: Some(size),
-            e_tag: Some(format!("\"{}\"", etag)),
+            e_tag: Some(ETag::Strong(etag.clone())),
             last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
             ..Default::default()
         };
@@ -1389,7 +1389,7 @@ impl S3 for StorageBackend {
                 Object{
                     key: Some(key),
                     size: Some(size),
-                    e_tag: Some(format!("\"{}\"", etag)),
+                    e_tag: Some(ETag::Strong(etag.clone())),
                     last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
                     ..Default::default()
                 }
@@ -1449,7 +1449,7 @@ impl S3 for StorageBackend {
             .map(|(key, size, etag)| ObjectVersion {
                 key: Some(key),
                 size: Some(size),
-                e_tag: Some(format!("\"{}\"", etag)),
+                e_tag: Some(ETag::Strong(etag.clone())),
                 last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
                 is_latest: Some(true),
                 version_id: Some("null".to_string()),
@@ -1528,7 +1528,7 @@ impl S3 for StorageBackend {
             .map(|(key, size, etag)| Object {
                 key: Some(key),
                 size: Some(size),
-                e_tag: Some(format!("\"{}\"", etag)),
+                e_tag: Some(ETag::Strong(etag.clone())),
                 last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
                 ..Default::default()
             })
@@ -1562,8 +1562,8 @@ impl S3 for StorageBackend {
         let input = req.input;
         let (src_bucket, src_key) = match &input.copy_source {
             CopySource::Bucket { bucket, key, .. } => (bucket.to_string(), key.to_string()),
-            CopySource::AccessPoint { .. } => {
-                return Err(S3Error::with_message(S3ErrorCode::NotImplemented, "AccessPoint copy source not supported"));
+            CopySource::AccessPoint { .. } | CopySource::Outpost { .. } => {
+                return Err(S3Error::with_message(S3ErrorCode::NotImplemented, "Only bucket/key copy sources are supported"));
             }
         };
 
@@ -1591,7 +1591,7 @@ impl S3 for StorageBackend {
 
         let output = CopyObjectOutput {
             copy_object_result: Some(CopyObjectResult {
-                e_tag: Some(format!("\"{}\"", etag)),
+                e_tag: Some(ETag::Strong(etag.clone())),
                 last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
                 ..Default::default()
             }),
@@ -1616,9 +1616,7 @@ impl S3 for StorageBackend {
         let parts = self.objects.list_parts(&input.bucket, upload_id).await
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
 
-        let part_number_marker = input.part_number_marker.as_deref()
-            .and_then(|s| s.parse::<i32>().ok())
-            .unwrap_or(0);
+        let part_number_marker = input.part_number_marker.unwrap_or(0);
         let max_parts = input.max_parts.unwrap_or(1000).max(1) as usize;
 
         let filtered: Vec<_> = parts.into_iter()
@@ -1631,14 +1629,14 @@ impl S3 for StorageBackend {
             .map(|(num, _blocks, size, etag)| Part {
                 part_number: Some(num),
                 size: Some(size),
-                e_tag: Some(format!("\"{}\"", etag)),
+                e_tag: Some(ETag::Strong(etag.clone())),
                 last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
                 ..Default::default()
             })
             .collect();
 
         let next_marker = if is_truncated {
-            result_parts.last().and_then(|p| p.part_number).map(|n| n.to_string())
+            result_parts.last().and_then(|p| p.part_number)
         } else {
             None
         };
@@ -1720,8 +1718,8 @@ impl S3 for StorageBackend {
 
         let (src_bucket, src_key) = match &input.copy_source {
             CopySource::Bucket { bucket, key, .. } => (bucket.to_string(), key.to_string()),
-            CopySource::AccessPoint { .. } => {
-                return Err(S3Error::with_message(S3ErrorCode::NotImplemented, "AccessPoint copy source not supported"));
+            CopySource::AccessPoint { .. } | CopySource::Outpost { .. } => {
+                return Err(S3Error::with_message(S3ErrorCode::NotImplemented, "Only bucket/key copy sources are supported"));
             }
         };
 
@@ -1787,7 +1785,7 @@ impl S3 for StorageBackend {
 
         let output = UploadPartCopyOutput {
             copy_part_result: Some(CopyPartResult {
-                e_tag: Some(format!("\"{}\"", etag)),
+                e_tag: Some(ETag::Strong(etag.clone())),
                 last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
                 ..Default::default()
             }),
@@ -1877,7 +1875,7 @@ impl S3 for StorageBackend {
             .map_err(|e| S3Error::with_message(S3ErrorCode::InternalError, e.to_string()))?;
 
         let output = UploadPartOutput{
-            e_tag: Some(format!("\"{}\"", etag)),
+            e_tag: Some(ETag::Strong(etag.clone())),
             ..Default::default()
         };
         Ok(S3Response::new(output))
@@ -1951,7 +1949,7 @@ impl S3 for StorageBackend {
         let output = CompleteMultipartUploadOutput{
             bucket: Some(input.bucket),
             key: Some(key),
-            e_tag: Some(format!("\"{}\"", final_etag)),
+            e_tag: Some(ETag::Strong(final_etag.clone())),
             ..Default::default()
         };
         Ok(S3Response::new(output))
@@ -1975,6 +1973,22 @@ impl S3 for StorageBackend {
 
 #[cfg(test)]
 mod tests {
+    /// Builds an `S3Request` with the given input and empty request metadata.
+    /// s3s 0.17 no longer provides a public constructor for tests.
+    fn s3_req<T>(input: T) -> S3Request<T> {
+        S3Request {
+            input,
+            method: hyper::http::Method::GET,
+            uri: hyper::http::Uri::from_static("/"),
+            headers: hyper::http::HeaderMap::new(),
+            extensions: hyper::http::Extensions::new(),
+            credentials: None,
+            region: None,
+            service: None,
+            trailing_headers: None,
+        }
+    }
+
     use super::*;
     use crate::chunking::FixedSizeStrategy;
     use crate::db::ReplicationEntry;
@@ -2452,21 +2466,7 @@ mod tests {
             bucket: bucket.to_string(),
             key: key.to_string(),
             body: Some(StreamingBlob::from(Body::from(data))),
-            acl: None, cache_control: None, content_disposition: None,
-            content_encoding: None, content_language: None, content_length: None,
-            content_md5: None, content_type: None, checksum_algorithm: None,
-            checksum_crc32: None, checksum_crc32c: None, checksum_sha1: None,
-            checksum_sha256: None, expires: None, grant_full_control: None,
-            grant_read: None, grant_read_acp: None, grant_write_acp: None,
-            metadata: None, server_side_encryption: None, storage_class: None,
-            website_redirect_location: None, sse_customer_algorithm: None,
-            sse_customer_key: None, sse_customer_key_md5: None,
-            ssekms_key_id: None, ssekms_encryption_context: None,
-            bucket_key_enabled: None, request_payer: None, tagging: None,
-            object_lock_mode: None, object_lock_retain_until_date: None,
-            object_lock_legal_hold_status: None, expected_bucket_owner: None,
-            checksum_crc64nvme: None, if_match: None, if_none_match: None,
-            write_offset_bytes: None,
+            ..Default::default()
         }
     }
 
@@ -2480,7 +2480,7 @@ mod tests {
         backend.disk_guard = crate::disk::DiskGuard::tripped();
 
         let err = match backend
-            .put_object(S3Request::new(put_input("b", "k", vec![0x41u8; 25])))
+            .put_object(s3_req(put_input("b", "k", vec![0x41u8; 25])))
             .await
         {
             Ok(_) => panic!("write should be refused under disk pressure"),
@@ -2500,7 +2500,7 @@ mod tests {
         backend.disk_guard = crate::disk::DiskGuard::over_quota();
 
         let err = match backend
-            .put_object(S3Request::new(put_input("b", "k", vec![0x41u8; 25])))
+            .put_object(s3_req(put_input("b", "k", vec![0x41u8; 25])))
             .await
         {
             Ok(_) => panic!("write should be refused when over quota"),
@@ -2518,7 +2518,7 @@ mod tests {
         let objects = MockObjectStore::new();
         let blocks = MockBlockStore::new();
         let backend = make_backend(objects.clone(), blocks.clone(), 10);
-        backend.put_object(S3Request::new(put_input("b", "k", vec![1, 2, 3]))).await.unwrap();
+        backend.put_object(s3_req(put_input("b", "k", vec![1, 2, 3]))).await.unwrap();
         assert!(objects.inserted.lock().unwrap().is_some());
     }
 
@@ -2531,7 +2531,7 @@ mod tests {
         let backend = make_backend(objects.clone(), blocks.clone(), 10);
 
         let data = vec![0x41u8; 25]; // 'A' * 25
-        let res = backend.put_object(S3Request::new(put_input("b", "k", data))).await.unwrap();
+        let res = backend.put_object(s3_req(put_input("b", "k", data))).await.unwrap();
 
         assert_eq!(*blocks.stored_count.lock().unwrap(), 3); // 10 + 10 + 5
         let inserted = objects.inserted.lock().unwrap();
@@ -2540,7 +2540,7 @@ mod tests {
         assert_eq!(key, "k");
         assert_eq!(*size, 25);
         assert_eq!(etag, "1995da96cd16a48cebcbc08424f6f945");
-        assert_eq!(res.output.e_tag.unwrap(), "\"1995da96cd16a48cebcbc08424f6f945\"");
+        assert_eq!(res.output.e_tag.unwrap(), ETag::Strong("1995da96cd16a48cebcbc08424f6f945".to_string()));
     }
 
     #[tokio::test]
@@ -2549,7 +2549,7 @@ mod tests {
         let blocks = MockBlockStore::new();
         let backend = make_backend(objects.clone(), blocks.clone(), 10);
 
-        let res = backend.put_object(S3Request::new(put_input("b", "empty", vec![]))).await.unwrap();
+        let res = backend.put_object(s3_req(put_input("b", "empty", vec![]))).await.unwrap();
 
         // No blocks to store.
         assert_eq!(*blocks.stored_count.lock().unwrap(), 0);
@@ -2557,7 +2557,7 @@ mod tests {
         let (_, _, size, _) = inserted.as_ref().unwrap();
         assert_eq!(*size, 0);
         // MD5 of empty string
-        assert_eq!(res.output.e_tag.unwrap(), "\"d41d8cd98f00b204e9800998ecf8427e\"");
+        assert_eq!(res.output.e_tag.unwrap(), ETag::Strong("d41d8cd98f00b204e9800998ecf8427e".to_string()));
     }
 
     #[tokio::test]
@@ -2566,14 +2566,14 @@ mod tests {
         let blocks = MockBlockStore::new();
         let backend = make_backend(objects.clone(), blocks.clone(), 10);
 
-        let res = backend.put_object(S3Request::new(put_input("b", "one", vec![0x61]))).await.unwrap();
+        let res = backend.put_object(s3_req(put_input("b", "one", vec![0x61]))).await.unwrap();
 
         assert_eq!(*blocks.stored_count.lock().unwrap(), 1);
         let inserted = objects.inserted.lock().unwrap();
         let (_, _, size, _) = inserted.as_ref().unwrap();
         assert_eq!(*size, 1);
         // MD5 of a single byte 0x61 ('a') = 0cc175b9c0f1b6a831c399e269772661
-        assert_eq!(res.output.e_tag.unwrap(), "\"0cc175b9c0f1b6a831c399e269772661\"");
+        assert_eq!(res.output.e_tag.unwrap(), ETag::Strong("0cc175b9c0f1b6a831c399e269772661".to_string()));
     }
 
     #[tokio::test]
@@ -2583,7 +2583,7 @@ mod tests {
         let blocks = MockBlockStore::new();
         let backend = make_backend(objects.clone(), blocks.clone(), 10);
 
-        backend.put_object(S3Request::new(put_input("b", "k", vec![0xBBu8; 20]))).await.unwrap();
+        backend.put_object(s3_req(put_input("b", "k", vec![0xBBu8; 20]))).await.unwrap();
         assert_eq!(*blocks.stored_count.lock().unwrap(), 2);
     }
 
@@ -2595,7 +2595,7 @@ mod tests {
         let blocks = MockBlockStore::new();
         let backend = make_backend(objects.clone(), blocks.clone(), 10);
 
-        backend.put_object(S3Request::new(put_input("b", "k", vec![0x42u8; 5]))).await.unwrap();
+        backend.put_object(s3_req(put_input("b", "k", vec![0x42u8; 5]))).await.unwrap();
 
         // remove_reference must have been called with the old ref_id.
         let removed = blocks.removed_refs.lock().unwrap();
@@ -2606,11 +2606,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_object_etag_is_quoted_in_response() {
+    async fn put_object_etag_is_strong_and_unquoted() {
+        // s3s adds the surrounding quotes when it writes the ETag header, so the
+        // value we return must not contain quotes itself.
         let backend = make_backend(MockObjectStore::new(), MockBlockStore::new(), 64);
-        let res = backend.put_object(S3Request::new(put_input("b", "k", vec![1, 2, 3]))).await.unwrap();
+        let res = backend.put_object(s3_req(put_input("b", "k", vec![1, 2, 3]))).await.unwrap();
         let etag = res.output.e_tag.unwrap();
-        assert!(etag.starts_with('"') && etag.ends_with('"'), "ETag must be quoted: {etag}");
+        assert!(etag.as_strong().is_some(), "ETag must be strong: {etag:?}");
+        assert!(!etag.value().contains('"'), "ETag value must be unquoted: {etag:?}");
     }
 
     // ── get_object ────────────────────────────────────────────────────────────
@@ -2619,14 +2622,7 @@ mod tests {
         GetObjectInput {
             bucket: bucket.to_string(),
             key: key.to_string(),
-            checksum_mode: None, expected_bucket_owner: None, if_match: None,
-            if_modified_since: None, if_none_match: None, if_unmodified_since: None,
-            part_number: None, range: None, request_payer: None,
-            response_cache_control: None, response_content_disposition: None,
-            response_content_encoding: None, response_content_language: None,
-            response_content_type: None, response_expires: None,
-            sse_customer_algorithm: None, sse_customer_key: None,
-            sse_customer_key_md5: None, version_id: None,
+            ..Default::default()
         }
     }
 
@@ -2636,15 +2632,15 @@ mod tests {
         let blocks = MockBlockStore::with_data(Bytes::from(vec![0xCCu8; 42]));
         let backend = make_backend(objects, blocks, 64);
 
-        let res = backend.get_object(S3Request::new(get_input("b", "k"))).await.unwrap();
+        let res = backend.get_object(s3_req(get_input("b", "k"))).await.unwrap();
         assert_eq!(res.output.content_length, Some(42));
-        assert_eq!(res.output.e_tag, Some("\"myetag\"".to_string()));
+        assert_eq!(res.output.e_tag, Some(ETag::Strong("myetag".to_string())));
     }
 
     #[tokio::test]
     async fn get_object_missing_key_returns_no_such_key() {
         let backend = make_backend(MockObjectStore::new(), MockBlockStore::new(), 64);
-        match backend.get_object(S3Request::new(get_input("b", "missing"))).await {
+        match backend.get_object(s3_req(get_input("b", "missing"))).await {
             Err(e) => assert_eq!(e.code(), &S3ErrorCode::NoSuchKey),
             Ok(_) => panic!("expected NoSuchKey error"),
         }
@@ -2656,9 +2652,7 @@ mod tests {
         DeleteObjectInput {
             bucket: bucket.to_string(),
             key: key.to_string(),
-            bypass_governance_retention: None, expected_bucket_owner: None,
-            if_match: None, if_match_last_modified_time: None, if_match_size: None,
-            mfa: None, request_payer: None, version_id: None,
+            ..Default::default()
         }
     }
 
@@ -2669,7 +2663,7 @@ mod tests {
         let blocks = MockBlockStore::new();
         let backend = make_backend(objects.clone(), blocks.clone(), 64);
 
-        backend.delete_object(S3Request::new(delete_input("b", "k"))).await.unwrap();
+        backend.delete_object(s3_req(delete_input("b", "k"))).await.unwrap();
 
         let removed = blocks.removed_refs.lock().unwrap();
         assert!(removed.iter().any(|r| r == "obj:b:k"), "remove_reference not called: {removed:?}");
@@ -2683,7 +2677,7 @@ mod tests {
         let objects = MockObjectStore::new();
         let backend = make_backend(objects.clone(), MockBlockStore::new(), 64);
 
-        backend.delete_object(S3Request::new(delete_input("b", "ghost"))).await.unwrap();
+        backend.delete_object(s3_req(delete_input("b", "ghost"))).await.unwrap();
 
         let deleted = objects.delete_calls.lock().unwrap();
         assert_eq!(deleted.as_slice(), &[("b".to_string(), "ghost".to_string())]);
@@ -2700,15 +2694,15 @@ mod tests {
             bucket: "b".to_string(),
             delete: Delete {
                 objects: vec![
-                    ObjectIdentifier { key: "k1".to_string(), e_tag: None, last_modified_time: None, size: None, version_id: None },
-                    ObjectIdentifier { key: "k2".to_string(), e_tag: None, last_modified_time: None, size: None, version_id: None },
+                    ObjectIdentifier { key: "k1".to_string(), ..Default::default() },
+                    ObjectIdentifier { key: "k2".to_string(), ..Default::default() },
                 ],
                 quiet: None,
             },
             bypass_governance_retention: None, checksum_algorithm: None,
             expected_bucket_owner: None, mfa: None, request_payer: None,
         };
-        let res = backend.delete_objects(S3Request::new(input)).await.unwrap();
+        let res = backend.delete_objects(s3_req(input)).await.unwrap();
         let deleted = res.output.deleted.unwrap_or_default();
         assert_eq!(deleted.len(), 2);
         let errors = res.output.errors.unwrap_or_default();
@@ -2721,14 +2715,7 @@ mod tests {
         HeadObjectInput {
             bucket: bucket.to_string(),
             key: key.to_string(),
-            checksum_mode: None, expected_bucket_owner: None, if_match: None,
-            if_modified_since: None, if_none_match: None, if_unmodified_since: None,
-            part_number: None, range: None, request_payer: None,
-            response_cache_control: None, response_content_disposition: None,
-            response_content_encoding: None, response_content_language: None,
-            response_content_type: None, response_expires: None,
-            sse_customer_algorithm: None, sse_customer_key: None,
-            sse_customer_key_md5: None, version_id: None,
+            ..Default::default()
         }
     }
 
@@ -2737,15 +2724,15 @@ mod tests {
         let objects = MockObjectStore::with_existing(vec![vec![0u8; 32]], 99, "headetag");
         let backend = make_backend(objects, MockBlockStore::new(), 64);
 
-        let res = backend.head_object(S3Request::new(head_input("b", "k"))).await.unwrap();
+        let res = backend.head_object(s3_req(head_input("b", "k"))).await.unwrap();
         assert_eq!(res.output.content_length, Some(99));
-        assert_eq!(res.output.e_tag, Some("\"headetag\"".to_string()));
+        assert_eq!(res.output.e_tag, Some(ETag::Strong("headetag".to_string())));
     }
 
     #[tokio::test]
     async fn head_object_missing_returns_no_such_key() {
         let backend = make_backend(MockObjectStore::new(), MockBlockStore::new(), 64);
-        match backend.head_object(S3Request::new(head_input("b", "gone"))).await {
+        match backend.head_object(s3_req(head_input("b", "gone"))).await {
             Err(e) => assert_eq!(e.code(), &S3ErrorCode::NoSuchKey),
             Ok(_) => panic!("expected NoSuchKey error"),
         }
@@ -2758,12 +2745,9 @@ mod tests {
         let backend = make_backend(MockObjectStore::new(), MockBlockStore::new(), 64);
         let input = ListObjectsV2Input {
             bucket: "b".to_string(),
-            continuation_token: None, delimiter: None, encoding_type: None,
-            expected_bucket_owner: None, fetch_owner: None, max_keys: None,
-            optional_object_attributes: vec![],
-            prefix: None, request_payer: None, start_after: None,
+            ..Default::default()
         };
-        let res = backend.list_objects_v2(S3Request::new(input)).await.unwrap();
+        let res = backend.list_objects_v2(s3_req(input)).await.unwrap();
         assert_eq!(res.output.key_count, Some(0));
         assert_eq!(res.output.is_truncated, Some(false));
     }
@@ -2773,16 +2757,14 @@ mod tests {
     fn versions_input(bucket: &str) -> ListObjectVersionsInput {
         ListObjectVersionsInput {
             bucket: bucket.to_string(),
-            delimiter: None, encoding_type: None, expected_bucket_owner: None,
-            key_marker: None, max_keys: None, optional_object_attributes: vec![],
-            prefix: None, request_payer: None, version_id_marker: None,
+            ..Default::default()
         }
     }
 
     #[tokio::test]
     async fn list_object_versions_empty_bucket() {
         let backend = make_backend(MockObjectStore::new(), MockBlockStore::new(), 64);
-        let res = backend.list_object_versions(S3Request::new(versions_input("b"))).await.unwrap();
+        let res = backend.list_object_versions(s3_req(versions_input("b"))).await.unwrap();
         assert_eq!(res.output.versions.as_deref().map(|v| v.len()), Some(0));
         assert_eq!(res.output.is_truncated, Some(false));
         assert_eq!(res.output.name.as_deref(), Some("b"));
@@ -2792,13 +2774,13 @@ mod tests {
     async fn list_object_versions_reports_single_null_version_per_object() {
         let objects = MockObjectStore::with_existing(vec![vec![0u8; 32]], 42, "vetag");
         let backend = make_backend(objects, MockBlockStore::new(), 64);
-        let res = backend.list_object_versions(S3Request::new(versions_input("b"))).await.unwrap();
+        let res = backend.list_object_versions(s3_req(versions_input("b"))).await.unwrap();
         let versions = res.output.versions.unwrap();
         assert_eq!(versions.len(), 1);
         let v = &versions[0];
         assert_eq!(v.key.as_deref(), Some("k"));
         assert_eq!(v.size, Some(42));
-        assert_eq!(v.e_tag.as_deref(), Some("\"vetag\""));
+        assert_eq!(v.e_tag, Some(ETag::Strong("vetag".to_string())));
         assert_eq!(v.version_id.as_deref(), Some("null"));
         assert_eq!(v.is_latest, Some(true));
         assert_eq!(res.output.delete_markers, None);
@@ -2814,15 +2796,11 @@ mod tests {
             upload_id: upload_id.to_string(),
             multipart_upload: Some(CompletedMultipartUpload {
                 parts: Some(vec![
-                    CompletedPart { part_number: Some(1), e_tag: Some("\"aabbccdd\"".to_string()), checksum_crc32: None, checksum_crc32c: None, checksum_crc64nvme: None, checksum_sha1: None, checksum_sha256: None },
-                    CompletedPart { part_number: Some(2), e_tag: Some("\"eeff0011\"".to_string()), checksum_crc32: None, checksum_crc32c: None, checksum_crc64nvme: None, checksum_sha1: None, checksum_sha256: None },
+                    CompletedPart { part_number: Some(1), e_tag: Some(ETag::Strong("aabbccdd".to_string())), ..Default::default() },
+                    CompletedPart { part_number: Some(2), e_tag: Some(ETag::Strong("eeff0011".to_string())), ..Default::default() },
                 ]),
             }),
-            checksum_crc32: None, checksum_crc32c: None, checksum_crc64nvme: None,
-            checksum_sha1: None, checksum_sha256: None, checksum_type: None,
-            expected_bucket_owner: None, if_match: None, if_none_match: None,
-            mpu_object_size: None, request_payer: None, sse_customer_algorithm: None,
-            sse_customer_key: None, sse_customer_key_md5: None,
+            ..Default::default()
         }
     }
 
@@ -2833,7 +2811,7 @@ mod tests {
         let backend = make_backend(objects.clone(), blocks.clone(), 64);
 
         let upload_id = uuid::Uuid::new_v4();
-        let res = backend.complete_multipart_upload(S3Request::new(
+        let res = backend.complete_multipart_upload(s3_req(
             complete_input("b", "k", &upload_id.to_string())
         )).await.unwrap();
 
@@ -2848,7 +2826,7 @@ mod tests {
         let backend = make_backend(objects.clone(), blocks.clone(), 64);
 
         let upload_id = uuid::Uuid::new_v4();
-        backend.complete_multipart_upload(S3Request::new(
+        backend.complete_multipart_upload(s3_req(
             complete_input("b", "k", &upload_id.to_string())
         )).await.unwrap();
 
@@ -2870,7 +2848,7 @@ mod tests {
         let upload_id = uuid::Uuid::new_v4();
         let mut input = complete_input("b", "different-key", &upload_id.to_string());
         input.key = "different-key".to_string();
-        match backend.complete_multipart_upload(S3Request::new(input)).await {
+        match backend.complete_multipart_upload(s3_req(input)).await {
             Err(e) => assert_eq!(e.code(), &S3ErrorCode::InvalidRequest),
             Ok(_) => panic!("expected InvalidRequest error for key mismatch"),
         }
@@ -2888,7 +2866,7 @@ mod tests {
             upload_id: upload_id.to_string(),
             expected_bucket_owner: None, if_match_initiated_time: None, request_payer: None,
         };
-        backend.abort_multipart_upload(S3Request::new(input)).await.unwrap();
+        backend.abort_multipart_upload(s3_req(input)).await.unwrap();
     }
 
     // ── deterministic ETag across chunk strategies ────────────────────────────
@@ -2901,8 +2879,8 @@ mod tests {
 
         async fn etag_for_chunk_size(data: Vec<u8>, chunk: usize) -> String {
             let b = make_backend(MockObjectStore::new(), MockBlockStore::new(), chunk);
-            let res = b.put_object(S3Request::new(put_input("b", "k", data))).await.unwrap();
-            res.output.e_tag.unwrap()
+            let res = b.put_object(s3_req(put_input("b", "k", data))).await.unwrap();
+            res.output.e_tag.unwrap().into_value()
         }
 
         let e1 = etag_for_chunk_size(data.clone(), 10).await;

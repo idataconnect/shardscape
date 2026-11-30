@@ -108,7 +108,7 @@ No hand-edited YAML. Secrets are generated, not typed.
 
 | Path | Purpose |
 |------|---------|
-| `GET /internal/cluster/config` | Cluster time + this node's identity (join + clock sync) |
+| `GET /internal/cluster/config` | Cluster time, system time + this node's identity (join + clock sync) |
 | `GET /internal/facts/{after}` | This site's own-originated facts after a cursor |
 | `GET /internal/nodes` | This site's full node registry (membership gossip) |
 | `GET /internal/join?id=&addr=` | Register a joining peer |
@@ -218,10 +218,22 @@ safety, no grace wait.
 
 ## Clock (`clock.rs`)
 
-`ClusterClock` wraps `SystemTime` with a signed millisecond offset relative to the
-cluster, applied to every LWW timestamp so causal ordering holds across sites even
-as local clocks drift. The offset is computed at join (RTT/2 + peer time) and
-refreshed by a background clock-sync task; it is persisted to `config.toml`.
+`ClusterClock` wraps `SystemTime` with a signed millisecond offset, applied to
+every LWW timestamp.
+
+- **Reference node.** The node with the lowest location id is the clock
+  reference and keeps offset 0. Every other node sets its offset from the
+  reference's *system* time (RTT/2 corrected), never from another node's
+  adjusted clock. Following adjusted clocks made offsets feed into each other
+  and grow by about RTT/2 on every sync.
+- **Sync schedule.** The offset is computed at join and persisted to
+  `config.toml`. A background task resyncs at startup and then every 5 minutes.
+  It ignores changes smaller than half the round trip or 10 ms.
+- **Monotonic floor.** `now_micros` never returns a timestamp at or below one it
+  already returned. At startup the floor is set to the newest timestamp in the
+  store, and every applied remote fact raises it. A downward offset correction
+  therefore cannot give a new write an older timestamp than existing data, and a
+  local write after an applied remote write always gets a later timestamp.
 
 ## Security
 
