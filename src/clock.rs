@@ -56,7 +56,12 @@ impl ClusterClock {
         let mut prev = self.last_micros.load(Ordering::Relaxed);
         loop {
             let next = wall.max(prev + 1);
-            match self.last_micros.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            match self.last_micros.compare_exchange_weak(
+                prev,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => return next,
                 Err(actual) => prev = actual,
             }
@@ -68,15 +73,24 @@ impl ClusterClock {
 /// its known peers. Every node computes the same answer from the same
 /// membership, and the reference node never adjusts its own clock, so offsets
 /// cannot feed back into each other.
-pub fn reference_location<'a>(local_id: &'a str, peer_ids: impl IntoIterator<Item = &'a str>) -> &'a str {
-    peer_ids.into_iter().fold(local_id, |min, id| if id < min { id } else { min })
+pub fn reference_location<'a>(
+    local_id: &'a str,
+    peer_ids: impl IntoIterator<Item = &'a str>,
+) -> &'a str {
+    peer_ids
+        .into_iter()
+        .fold(local_id, |min, id| if id < min { id } else { min })
 }
 
 /// Computes this node's offset in milliseconds toward a reference node, given
 /// the reference's system time, the request round-trip time, and the local
 /// system time when the response arrived. Assumes the reference sampled its
 /// clock halfway through the round trip.
-pub fn offset_toward(reference_system_micros: i64, rtt_micros: i64, local_system_micros_at_receipt: i64) -> i64 {
+pub fn offset_toward(
+    reference_system_micros: i64,
+    rtt_micros: i64,
+    local_system_micros_at_receipt: i64,
+) -> i64 {
     (reference_system_micros + rtt_micros / 2 - local_system_micros_at_receipt) / 1000
 }
 
@@ -159,7 +173,10 @@ mod tests {
         clock.set_offset(10_000); // +10 seconds
         let t1 = clock.now_micros();
         // t1 should be at least 9.9 s ahead of t0.
-        assert!(t1 - t0 >= 9_900_000, "offset change not reflected: t1={t1}, t0={t0}");
+        assert!(
+            t1 - t0 >= 9_900_000,
+            "offset change not reflected: t1={t1}, t0={t0}"
+        );
     }
 
     #[test]
@@ -168,7 +185,10 @@ mod tests {
         let before = clock.now_micros();
         clock.set_offset(0);
         let after = clock.now_micros();
-        assert!(after > before, "clock went backwards after offset drop: {after} <= {before}");
+        assert!(
+            after > before,
+            "clock went backwards after offset drop: {after} <= {before}"
+        );
     }
 
     #[test]
@@ -227,6 +247,9 @@ mod tests {
             let reference_system = local_receipt - rtt / 2 + skew_micros;
             offsets.push(offset_toward(reference_system, rtt, local_receipt));
         }
-        assert!(offsets.iter().all(|&o| o == 5000), "offsets drifted: {offsets:?}");
+        assert!(
+            offsets.iter().all(|&o| o == 5000),
+            "offsets drifted: {offsets:?}"
+        );
     }
 }

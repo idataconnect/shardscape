@@ -29,6 +29,17 @@ of sites.
 ## Features
 
 - **S3-compatible API** — works with any S3 client (aws-cli, rclone, boto3, etc.)
+- **Upload integrity checks** — accepts the aws-chunked uploads with trailing
+  checksums that current aws-cli and AWS SDKs send by default
+  (`STREAMING-UNSIGNED-PAYLOAD-TRAILER` and
+  `STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER`), and verifies every
+  `x-amz-checksum-*` value (CRC32, CRC32C, CRC64NVME, SHA-1, SHA-256, SHA-512,
+  MD5, XXHASH64/3/128, as header or trailer) and `Content-MD5` against the bytes
+  received, rejecting a mismatch with `BadDigest`. Multipart uploads get the
+  whole-object checksum too (`FULL_OBJECT` CRCs or `COMPOSITE`), built from
+  the verified part checksums, and CompleteMultipartUpload checks every listed
+  part's ETag and checksum. You don't need the client-side
+  `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` workaround
 - **Content-addressed deduplication** — identical data is stored once, globally
 - **Async replication** — sites converge without consensus; no quorum needed
 - **Offline-tolerant** — a site can be offline for weeks and rejoin cleanly
@@ -40,6 +51,8 @@ of sites.
 ## Quick start
 
 ### Build
+
+Requires Rust 1.96 or newer.
 
 ```sh
 cargo build --release
@@ -151,7 +164,9 @@ node.
 ## Limitations
 
 - **No S3 object versioning** — each key holds one version, resolved by
-  last-write-wins. `ListObjectVersions` is not supported.
+  last-write-wins. `ListObjectVersions` works, and reports every object as a
+  single latest version with the `null` version id, as S3 does for a bucket
+  that has never had versioning enabled.
 - **LWW conflict resolution** — concurrent writes to the same key from different
   sites resolve by timestamp; there is no conflict detection or multi-version
   concurrency.
