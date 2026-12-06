@@ -50,11 +50,15 @@ These land first, in this order. Each is useful by itself.
    `updated_at`. Clients use this
    value to order versions, and lifecycle uses it to compute object age.
 
-3. **Feature negotiation.** Add a `features` list to the cluster config response
-   (for example `["versioning-v1"]`). An older node that receives a versioned
-   fact would ignore the version ID and overwrite its current object, so
-   `PutBucketVersioning Enabled` is refused until every known peer reports the
-   feature.
+3. **Feature negotiation.** Done. The cluster config response carries a
+   `features` list (`store::FEATURES`, currently `["bucket-settings-v1"]`).
+   During membership gossip each node fetches every peer's features at most
+   every five minutes and stores them in `nodes.features`.
+   `peers_missing_feature` lists peers that have not reported a feature,
+   including peers whose features are not known yet. The lifecycle API will
+   refuse to write bucket settings until every peer reports
+   `bucket-settings-v1`, and `PutBucketVersioning Enabled` will do the same
+   with `versioning-v1`.
 
 4. **Tombstone purge.** Done. An hourly task deletes object tombstones and
    cleared bucket settings once every known peer has caught up past them.

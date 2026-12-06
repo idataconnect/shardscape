@@ -162,6 +162,10 @@ struct ClusterConfigResponse {
     location_id: String,
     #[serde(default)]
     advertise_addr: String,
+    /// Features the responding node supports (see `store::FEATURES`). Empty
+    /// from nodes that predate this field.
+    #[serde(default)]
+    features: Vec<String>,
 }
 
 /// Max facts returned per `/internal/facts` page; the puller loops on full pages
@@ -612,6 +616,7 @@ async fn handle_internal_request(
             system_time_micros: Some(clock::ClusterClock::system_micros()),
             location_id: backend.config.storage.local_location_id.clone(),
             advertise_addr: backend.config.server.advertise_addr.clone(),
+            features: store::FEATURES.iter().map(|f| f.to_string()).collect(),
         };
         let body = match serde_json::to_vec(&config_resp) {
             Ok(b) => b,
@@ -1218,6 +1223,41 @@ async fn gossip_membership(
                 }
             }
             Err(e) => peer_link_failed(peer_id, "membership gossip", e),
+        }
+    }
+    refresh_peer_features(db, secret, private_key, psk).await;
+}
+
+/// How long a peer's reported features are reused before fetching them again.
+const PEER_FEATURES_REFRESH_MS: i64 = 5 * 60 * 1000;
+
+/// Fetches the cluster config of each peer whose features were last fetched
+/// more than `PEER_FEATURES_REFRESH_MS` ago, and stores the features it reports.
+/// An unreachable peer keeps its previous features and is retried next round.
+async fn refresh_peer_features(db: &db::Db, secret: &str, private_key: &[u8], psk: &[u8; 32]) {
+    let stale = match db.peers_with_stale_features(PEER_FEATURES_REFRESH_MS).await {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("Features: failed to list peers: {e}");
+            return;
+        }
+    };
+    for (peer_id, peer_url) in stale {
+        match noise_get_json(
+            &peer_url,
+            "/internal/cluster/config",
+            secret,
+            private_key,
+            psk,
+        )
+        .await
+        {
+            Ok((info, _rtt)) => {
+                if let Err(e) = db.set_peer_features(&peer_id, &info.features).await {
+                    warn!("Features: failed to store features of {peer_id}: {e}");
+                }
+            }
+            Err(e) => peer_link_failed(&peer_id, "feature check", e),
         }
     }
 }

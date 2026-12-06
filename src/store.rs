@@ -107,6 +107,13 @@ impl Fact {
     }
 }
 
+/// Features this node supports, advertised to peers in the cluster config
+/// response. A change that older nodes cannot handle checks that every peer
+/// reports the matching feature before it is allowed.
+///
+/// - `bucket-settings-v1`: understands `Fact::BucketSetting`.
+pub const FEATURES: &[&str] = &["bucket-settings-v1"];
+
 /// Outcome of one `purge_tombstones` pass.
 #[derive(Debug)]
 pub struct PurgeReport {
@@ -361,6 +368,13 @@ impl Store {
         // Cluster-clock micros at which this node last held every fact the peer
         // had. 0 = never. Tombstone purge waits for every peer to pass a
         // tombstone's timestamp.
+        // Comma-separated features the peer last reported. NULL = not yet known.
+        let _ = conn.execute("ALTER TABLE nodes ADD COLUMN features TEXT", []);
+        // Cluster-clock millis when the peer's features were last fetched.
+        let _ = conn.execute(
+            "ALTER TABLE nodes ADD COLUMN features_checked_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
         let _ = conn.execute(
             "ALTER TABLE replication_cursors ADD COLUMN caught_up_at INTEGER NOT NULL DEFAULT 0",
             [],
@@ -1002,6 +1016,60 @@ impl Store {
             return Ok(());
         }
         self.upsert_node(location_id, api_url).await
+    }
+
+    /// Stores the features a peer reported and when they were fetched.
+    pub async fn set_peer_features(&self, location_id: &str, features: &[String]) -> Result<()> {
+        let now = self.now_millis();
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE nodes SET features = ?2, features_checked_at = ?3 WHERE location_id = ?1",
+            params![location_id, features.join(","), now],
+        )?;
+        Ok(())
+    }
+
+    /// Peers whose features were last fetched before `older_than_ms` ago (or
+    /// never), as (location_id, api_url).
+    pub async fn peers_with_stale_features(
+        &self,
+        older_than_ms: i64,
+    ) -> Result<Vec<(String, String)>> {
+        let cutoff = self.now_millis() - older_than_ms;
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT location_id, api_url FROM nodes
+             WHERE location_id != ?1 AND features_checked_at < ?2 ORDER BY location_id",
+        )?;
+        let rows = stmt.query_map(params![self.local_location_id, cutoff], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    /// Known peers that have not reported `feature`, including peers whose
+    /// features are not known yet. An empty result means every peer supports it.
+    // Unused until the first feature-gated API (lifecycle configuration).
+    #[allow(dead_code)]
+    pub async fn peers_missing_feature(&self, feature: &str) -> Result<Vec<String>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT location_id, features FROM nodes WHERE location_id != ?1 ORDER BY location_id",
+        )?;
+        let rows = stmt.query_map(params![self.local_location_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })?;
+        let mut missing = Vec::new();
+        for row in rows {
+            let (id, features) = row?;
+            let has = features
+                .as_deref()
+                .is_some_and(|f| f.split(',').any(|x| x == feature));
+            if !has {
+                missing.push(id);
+            }
+        }
+        Ok(missing)
     }
 
     async fn upsert_node(&self, location_id: &str, api_url: &str) -> Result<()> {
@@ -1925,6 +1993,24 @@ mod tests {
                 r.get(0)
             })
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn peers_missing_feature_until_reported() {
+        let a = store_with("a", 0).await;
+        a.register_node("http://a").await.unwrap();
+        a.record_peer("b", "http://b").await.unwrap();
+        a.record_peer("c", "http://c").await.unwrap();
+        assert_eq!(a.peers_missing_feature("x").await.unwrap(), vec!["b", "c"]);
+        assert_eq!(a.peers_with_stale_features(1000).await.unwrap().len(), 2);
+
+        a.set_peer_features("b", &["x".into(), "y".into()])
+            .await
+            .unwrap();
+        a.set_peer_features("c", &["y".into()]).await.unwrap();
+        assert_eq!(a.peers_missing_feature("x").await.unwrap(), vec!["c"]);
+        assert!(a.peers_missing_feature("y").await.unwrap().is_empty());
+        assert!(a.peers_with_stale_features(1000).await.unwrap().is_empty());
     }
 
     #[tokio::test]
