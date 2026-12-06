@@ -25,26 +25,29 @@ The parts that need care are listed under "Risks and decisions".
 
 These land first, in this order. Each is useful by itself.
 
-1. **Bucket configuration table and fact.** Buckets are implicit today. Add a
-   `buckets` table with one row per configured bucket and one LWW timestamp per
-   setting, so that a versioning change at one site and a lifecycle change at
-   another site do not overwrite each other:
+1. **Bucket configuration table and fact.** Done. Buckets are still implicit,
+   but settings live in a `bucket_settings` table with one row per
+   (bucket, setting). Each row is its own LWW register, so a versioning change
+   at one site and a lifecycle change at another site do not overwrite each
+   other:
 
    ```sql
-   CREATE TABLE buckets (
-       bucket            TEXT PRIMARY KEY,
-       versioning        TEXT NOT NULL DEFAULT 'unversioned', -- unversioned | enabled | suspended
-       versioning_ts     INTEGER NOT NULL DEFAULT 0,
-       lifecycle         TEXT,                                 -- JSON, NULL = no rules
-       lifecycle_ts      INTEGER NOT NULL DEFAULT 0
+   CREATE TABLE bucket_settings (
+       bucket     TEXT NOT NULL,
+       setting    TEXT NOT NULL,   -- 'versioning', 'lifecycle', ...
+       value      TEXT,            -- NULL = cleared
+       updated_at INTEGER NOT NULL,
+       PRIMARY KEY (bucket, setting)
    );
    ```
 
-   Add `Fact::BucketSetting { bucket, setting, value }`. Applying it updates one
-   column pair only if the incoming timestamp is newer.
+   `Fact::BucketSetting { bucket, setting, value }` replicates changes. Equal
+   timestamps keep the larger value. A node that receives a fact kind it cannot
+   decode stops at that fact and retries it on later passes instead of
+   skipping it.
 
-2. **Real LastModified.** Every response currently reports the current time as
-   `LastModified`. Return the stored `updated_at` instead. Clients use this
+2. **Real LastModified.** Done. GET, HEAD and listings return the stored
+   `updated_at`. Clients use this
    value to order versions, and lifecycle uses it to compute object age.
 
 3. **Feature negotiation.** Add a `features` list to the cluster config response
@@ -53,10 +56,15 @@ These land first, in this order. Each is useful by itself.
    `PutBucketVersioning Enabled` is refused until every known peer reports the
    feature.
 
-4. **Tombstone purge.** Delete tombstone rows older than a configurable horizon.
-   The current code never purges them. Versioning adds many more removed
-   rows, so this has to exist before versioning ships. See the decision below on
-   the horizon length.
+4. **Tombstone purge.** Done. An hourly task deletes object tombstones and
+   cleared bucket settings once every known peer has caught up past them.
+   After each fact pull that leaves this node holding all of a peer's facts,
+   the node records the time of that pull. The purge cutoff is the earliest
+   such time across all peers, minus one hour for clock skew. A peer this node
+   has never caught up with blocks the purge. There is no fixed age horizon,
+   so a site that is offline for months does not bring deleted objects back.
+   The cost is that a peer that is gone for good blocks purging until it is
+   removed from the `nodes` table.
 
 ## Data model
 
@@ -159,12 +167,8 @@ check that both stores end with the same rows.
   LWW timestamp. The clock reference fix keeps sites within tens of
   milliseconds, so two puts closer together than that at different sites may
   rank differently than wall-clock order. Both versions are kept either way.
-- **Tombstone purge horizon.** A removed-version tombstone that is purged
-  before an offline site has sent its copy of that version would let the
-  version come back. The architecture expects sites to be offline for weeks.
-  Proposal: default horizon 90 days, configurable, and a warning in
-  `shardscape status` when a peer has been unreachable for longer than half the
-  horizon. This needs your decision.
+- **Tombstone purge.** Decided: purge only after every peer has caught up
+  (see prerequisite 4). Removed-version tombstones should use the same rule.
 - **Mixed-version clusters.** Covered by feature negotiation. Until every peer
   reports the feature, versioning cannot be enabled.
 - **Storage growth.** Enabled buckets grow without limit until lifecycle

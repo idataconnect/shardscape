@@ -13,7 +13,7 @@ use crate::chunking::ChunkingStrategy;
 use crate::config::Config;
 use crate::db::Db;
 use crate::hashing::compute_shard_id;
-use crate::store::{PartRecord, UploadRecord};
+use crate::store::{ListedObject, PartRecord, StoredObject, UploadRecord};
 use md5::{Digest, Md5};
 
 /// The ten `checksum_*` fields that S3 DTOs carrying checksums (PutObject,
@@ -54,6 +54,13 @@ macro_rules! set_checksums {
     }};
 }
 
+/// Converts a cluster-clock timestamp in microseconds since the Unix epoch to
+/// an S3 timestamp. Negative values are clamped to the epoch.
+fn timestamp_from_micros(micros: i64) -> Timestamp {
+    let since_epoch = std::time::Duration::from_micros(micros.max(0) as u64);
+    Timestamp::from(std::time::UNIX_EPOCH + since_epoch)
+}
+
 #[async_trait]
 pub trait ObjectStore: Send + Sync {
     async fn insert_object(
@@ -70,7 +77,7 @@ pub trait ObjectStore: Send + Sync {
         &self,
         bucket: &str,
         key: &str,
-    ) -> Result<Option<(Vec<Vec<u8>>, i64, String)>, anyhow::Error>;
+    ) -> Result<Option<StoredObject>, anyhow::Error>;
 
     /// Metadata sizes (bytes) for a list of block hashes, in the same order.
     /// Used to resolve Range requests to block boundaries without fetching the
@@ -88,7 +95,7 @@ pub trait ObjectStore: Send + Sync {
         start_after: Option<&str>,
         prefix: Option<&str>,
         page_size: usize,
-    ) -> Result<(Vec<(String, i64, String)>, bool), anyhow::Error>;
+    ) -> Result<(Vec<ListedObject>, bool), anyhow::Error>;
 
     async fn delete_object(&self, bucket: &str, key: &str) -> Result<(), anyhow::Error>;
 
@@ -304,7 +311,7 @@ impl ObjectStore for Db {
         &self,
         bucket: &str,
         key: &str,
-    ) -> Result<Option<(Vec<Vec<u8>>, i64, String)>, anyhow::Error> {
+    ) -> Result<Option<StoredObject>, anyhow::Error> {
         self.get_object(bucket, key).await
     }
 
@@ -322,7 +329,7 @@ impl ObjectStore for Db {
         start_after: Option<&str>,
         prefix: Option<&str>,
         page_size: usize,
-    ) -> Result<(Vec<(String, i64, String)>, bool), anyhow::Error> {
+    ) -> Result<(Vec<ListedObject>, bool), anyhow::Error> {
         self.list_objects(bucket, start_after, prefix, page_size)
             .await
     }
@@ -1280,7 +1287,7 @@ impl StorageBackend {
                         S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
                     })?;
                 let next_token = if is_truncated {
-                    objects.last().map(|(k, _, _)| k.clone())
+                    objects.last().map(|(k, ..)| k.clone())
                 } else {
                     None
                 };
@@ -1292,7 +1299,7 @@ impl StorageBackend {
             // result to max_keys — CommonPrefixes and Contents both count toward it.
             Some(delim) => {
                 const SCAN_CAP: usize = 100_000;
-                let mut gathered: Vec<(String, i64, String)> = Vec::new();
+                let mut gathered: Vec<ListedObject> = Vec::new();
                 let mut cursor = start_after.map(|s| s.to_string());
                 loop {
                     let (page, more) = self
@@ -1302,7 +1309,7 @@ impl StorageBackend {
                         .map_err(|e| {
                             S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
                         })?;
-                    let last = page.last().map(|(k, _, _)| k.clone());
+                    let last = page.last().map(|(k, ..)| k.clone());
                     gathered.extend(page);
                     match last {
                         Some(k) if more && gathered.len() < SCAN_CAP => cursor = Some(k),
@@ -1323,19 +1330,19 @@ impl StorageBackend {
 /// prefixes — the ListObjectsV2 delimiter semantics, factored out as a pure
 /// function so the grouping is unit-testable without a live store.
 fn group_by_delimiter(
-    objects: Vec<(String, i64, String)>,
+    objects: Vec<ListedObject>,
     prefix: &str,
     delimiter: &str,
-) -> (Vec<(String, i64, String)>, Vec<String>) {
+) -> (Vec<ListedObject>, Vec<String>) {
     let mut contents = Vec::new();
     let mut common: Vec<String> = Vec::new();
-    for (key, size, etag) in objects {
+    for (key, size, etag, ts) in objects {
         // A key that doesn't start with the prefix shouldn't reach here (the
         // store already filters), but if it did we keep it as a plain content.
         let rest = match key.strip_prefix(prefix) {
             Some(r) => r,
             None => {
-                contents.push((key, size, etag));
+                contents.push((key, size, etag, ts));
                 continue;
             }
         };
@@ -1348,7 +1355,7 @@ fn group_by_delimiter(
                     common.push(cp);
                 }
             }
-            None => contents.push((key, size, etag)),
+            None => contents.push((key, size, etag, ts)),
         }
     }
     (contents, common)
@@ -1417,23 +1424,18 @@ fn slice_block_bytes(data: Bytes, skip: u64, take: Option<u64>) -> Bytes {
 
 /// One page of a listing: (contents as (key, size, etag), common prefixes,
 /// is_truncated, next continuation token / marker).
-type ListingPage = (
-    Vec<(String, i64, String)>,
-    Vec<String>,
-    bool,
-    Option<String>,
-);
+type ListingPage = (Vec<ListedObject>, Vec<String>, bool, Option<String>);
 
 /// Merge grouped contents and common prefixes into a single key-ordered result
 /// truncated to `max_keys` (both counting toward the cap, per S3). Returns
 /// (kept_contents, kept_common_prefixes, is_truncated, next_continuation_token).
 fn merge_and_truncate(
-    contents: Vec<(String, i64, String)>,
+    contents: Vec<ListedObject>,
     common: Vec<String>,
     max_keys: usize,
 ) -> ListingPage {
     enum Item {
-        Obj((String, i64, String)),
+        Obj(ListedObject),
         Prefix(String),
     }
     let mut merged: Vec<(String, Item)> = Vec::with_capacity(contents.len() + common.len());
@@ -1546,7 +1548,7 @@ impl S3 for StorageBackend {
         info!(bucket, key, shard_id, total_size, etag, "PutObject");
 
         // Handle overwrite ref-counting
-        if let Ok(Some((old_blocks, _, _))) = self.objects.get_object(&bucket, &key).await {
+        if let Ok(Some((old_blocks, ..))) = self.objects.get_object(&bucket, &key).await {
             let ref_id = format!("obj:{}:{}", bucket, key);
             for hash in old_blocks {
                 let _ = self.blocks.remove_reference(&hash, &ref_id).await;
@@ -1581,7 +1583,7 @@ impl S3 for StorageBackend {
         let bucket = input.bucket;
         let key = input.key;
 
-        let (blocks, size, etag) = self
+        let (blocks, size, etag, updated_at) = self
             .objects
             .get_object(&bucket, &key)
             .await
@@ -1666,7 +1668,7 @@ impl S3 for StorageBackend {
             content_range,
             accept_ranges: Some("bytes".to_string()),
             e_tag: Some(ETag::Strong(etag.to_string())),
-            last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
+            last_modified: Some(timestamp_from_micros(updated_at)),
             ..Default::default()
         };
         Ok(S3Response::new(output))
@@ -1733,7 +1735,7 @@ impl S3 for StorageBackend {
         .await?;
         let input = req.input;
 
-        if let Ok(Some((blocks, _, _))) = self.objects.get_object(&input.bucket, &input.key).await {
+        if let Ok(Some((blocks, ..))) = self.objects.get_object(&input.bucket, &input.key).await {
             let ref_id = format!("obj:{}:{}", input.bucket, input.key);
             for hash in blocks {
                 let _ = self.blocks.remove_reference(&hash, &ref_id).await;
@@ -1758,7 +1760,7 @@ impl S3 for StorageBackend {
         let mut errors = Vec::new();
 
         for object in input.delete.objects {
-            if let Ok(Some((blocks, _, _))) =
+            if let Ok(Some((blocks, ..))) =
                 self.objects.get_object(&input.bucket, &object.key).await
             {
                 let ref_id = format!("obj:{}:{}", input.bucket, object.key);
@@ -1807,7 +1809,7 @@ impl S3 for StorageBackend {
         let bucket = input.bucket;
         let key = input.key;
 
-        let (_blocks, size, etag) = self
+        let (_blocks, size, etag, updated_at) = self
             .objects
             .get_object(&bucket, &key)
             .await
@@ -1817,7 +1819,7 @@ impl S3 for StorageBackend {
         let output = HeadObjectOutput {
             content_length: Some(size),
             e_tag: Some(ETag::Strong(etag.to_string())),
-            last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
+            last_modified: Some(timestamp_from_micros(updated_at)),
             ..Default::default()
         };
         Ok(S3Response::new(output))
@@ -1846,11 +1848,11 @@ impl S3 for StorageBackend {
 
         let contents: Vec<Object> = kept
             .into_iter()
-            .map(|(key, size, etag)| Object {
+            .map(|(key, size, etag, ts)| Object {
                 key: Some(key),
                 size: Some(size),
                 e_tag: Some(ETag::Strong(etag.to_string())),
-                last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
+                last_modified: Some(timestamp_from_micros(ts)),
                 ..Default::default()
             })
             .collect();
@@ -1912,11 +1914,11 @@ impl S3 for StorageBackend {
 
         let versions: Vec<ObjectVersion> = kept
             .into_iter()
-            .map(|(key, size, etag)| ObjectVersion {
+            .map(|(key, size, etag, ts)| ObjectVersion {
                 key: Some(key),
                 size: Some(size),
                 e_tag: Some(ETag::Strong(etag.to_string())),
-                last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
+                last_modified: Some(timestamp_from_micros(ts)),
                 is_latest: Some(true),
                 version_id: Some("null".to_string()),
                 ..Default::default()
@@ -1974,7 +1976,7 @@ impl S3 for StorageBackend {
                         S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
                     })?;
                 let next_marker = if is_truncated {
-                    objects.last().map(|(k, _, _)| k.clone())
+                    objects.last().map(|(k, ..)| k.clone())
                 } else {
                     None
                 };
@@ -1982,7 +1984,7 @@ impl S3 for StorageBackend {
             }
             Some(delim) => {
                 const SCAN_CAP: usize = 100_000;
-                let mut gathered: Vec<(String, i64, String)> = Vec::new();
+                let mut gathered: Vec<ListedObject> = Vec::new();
                 let mut cursor = marker.map(|s| s.to_string());
                 loop {
                     let (page, more) = self
@@ -1992,7 +1994,7 @@ impl S3 for StorageBackend {
                         .map_err(|e| {
                             S3Error::with_message(S3ErrorCode::InternalError, e.to_string())
                         })?;
-                    let last = page.last().map(|(k, _, _)| k.clone());
+                    let last = page.last().map(|(k, ..)| k.clone());
                     gathered.extend(page);
                     match last {
                         Some(k) if more && gathered.len() < SCAN_CAP => cursor = Some(k),
@@ -2006,11 +2008,11 @@ impl S3 for StorageBackend {
 
         let contents: Vec<Object> = kept
             .into_iter()
-            .map(|(key, size, etag)| Object {
+            .map(|(key, size, etag, ts)| Object {
                 key: Some(key),
                 size: Some(size),
                 e_tag: Some(ETag::Strong(etag.to_string())),
-                last_modified: Some(Timestamp::from(std::time::SystemTime::now())),
+                last_modified: Some(timestamp_from_micros(ts)),
                 ..Default::default()
             })
             .collect();
@@ -2061,7 +2063,7 @@ impl S3 for StorageBackend {
             }
         };
 
-        let (blocks, size, etag) = self
+        let (blocks, size, etag, _) = self
             .objects
             .get_object(&src_bucket, &src_key)
             .await
@@ -2075,8 +2077,7 @@ impl S3 for StorageBackend {
         let shard_id = compute_shard_id(&dest_key);
 
         let dest_ref_id = format!("obj:{}:{}", dest_bucket, dest_key);
-        if let Ok(Some((old_blocks, _, _))) = self.objects.get_object(&dest_bucket, &dest_key).await
-        {
+        if let Ok(Some((old_blocks, ..))) = self.objects.get_object(&dest_bucket, &dest_key).await {
             for hash in old_blocks {
                 let _ = self.blocks.remove_reference(&hash, &dest_ref_id).await;
             }
@@ -2271,7 +2272,7 @@ impl S3 for StorageBackend {
             }
         };
 
-        let (src_blocks, src_size, _src_etag) = self
+        let (src_blocks, src_size, _src_etag, _) = self
             .objects
             .get_object(&src_bucket, &src_key)
             .await
@@ -2671,7 +2672,7 @@ impl S3 for StorageBackend {
         let up_ref_id = format!("upload:{}:{}", input.bucket, input.upload_id);
 
         // Handle overwrite ref-counting
-        if let Ok(Some((old_blocks, _, _))) = self.objects.get_object(&input.bucket, &key).await {
+        if let Ok(Some((old_blocks, ..))) = self.objects.get_object(&input.bucket, &key).await {
             for hash in old_blocks {
                 let _ = self.blocks.remove_reference(&hash, &obj_ref_id).await;
             }
@@ -2768,9 +2769,9 @@ mod tests {
             .collect()
     }
 
-    fn kv(keys: &[&str]) -> Vec<(String, i64, String)> {
+    fn kv(keys: &[&str]) -> Vec<ListedObject> {
         keys.iter()
-            .map(|k| (k.to_string(), 0i64, "etag".to_string()))
+            .map(|k| (k.to_string(), 0i64, "etag".to_string(), 0i64))
             .collect()
     }
 
@@ -2785,10 +2786,7 @@ mod tests {
         assert_eq!(common, vec!["datasets/".to_string(), "notes/".to_string()]);
         // Only the key with no delimiter past the prefix stays in Contents.
         assert_eq!(
-            contents
-                .iter()
-                .map(|(k, _, _)| k.clone())
-                .collect::<Vec<_>>(),
+            contents.iter().map(|(k, ..)| k.clone()).collect::<Vec<_>>(),
             vec!["top.txt"]
         );
     }
@@ -2814,10 +2812,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            contents
-                .iter()
-                .map(|(k, _, _)| k.clone())
-                .collect::<Vec<_>>(),
+            contents.iter().map(|(k, ..)| k.clone()).collect::<Vec<_>>(),
             vec!["datasets/top.txt"]
         );
     }
@@ -2840,10 +2835,7 @@ mod tests {
         // 4 items, max 3 → truncated at the 3rd in key order (a.txt, m/, n/).
         assert!(truncated);
         assert_eq!(
-            contents
-                .iter()
-                .map(|(k, _, _)| k.clone())
-                .collect::<Vec<_>>(),
+            contents.iter().map(|(k, ..)| k.clone()).collect::<Vec<_>>(),
             vec!["a.txt"]
         );
         assert_eq!(common, vec!["m/".to_string(), "n/".to_string()]);
@@ -3056,7 +3048,7 @@ mod tests {
 
     // ── Shared mock infrastructure ────────────────────────────────────────────
 
-    type ExistingObject = Option<(Vec<Vec<u8>>, i64, String)>;
+    type ExistingObject = Option<StoredObject>;
 
     /// Tracks all insert_object calls and optionally holds pre-seeded objects
     /// for get_object (used to test overwrite / delete ref-counting paths).
@@ -3077,7 +3069,7 @@ mod tests {
 
         fn with_existing(blocks: Vec<Vec<u8>>, size: i64, etag: &str) -> Arc<Self> {
             let store = Self::new();
-            *store.existing.lock().unwrap() = Some((blocks, size, etag.to_string()));
+            *store.existing.lock().unwrap() = Some((blocks, size, etag.to_string(), 0));
             store
         }
     }
@@ -3101,7 +3093,7 @@ mod tests {
             &self,
             _b: &str,
             _k: &str,
-        ) -> Result<Option<(Vec<Vec<u8>>, i64, String)>, anyhow::Error> {
+        ) -> Result<Option<StoredObject>, anyhow::Error> {
             Ok(self.existing.lock().unwrap().clone())
         }
         async fn block_sizes(&self, hashes: &[Vec<u8>]) -> Result<Vec<i64>, anyhow::Error> {
@@ -3116,13 +3108,13 @@ mod tests {
             _s: Option<&str>,
             _p: Option<&str>,
             _ps: usize,
-        ) -> Result<(Vec<(String, i64, String)>, bool), anyhow::Error> {
+        ) -> Result<(Vec<ListedObject>, bool), anyhow::Error> {
             // Surface the "existing" object (if any) under key "k".
             let existing = self.existing.lock().unwrap().clone();
             Ok((
                 existing
                     .into_iter()
-                    .map(|(_, size, etag)| ("k".to_string(), size, etag))
+                    .map(|(_, size, etag, ts)| ("k".to_string(), size, etag, ts))
                     .collect(),
                 false,
             ))

@@ -26,6 +26,13 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::clock::ClusterClock;
+
+/// A stored object as returned by `get_object`: block hashes, size, ETag, and
+/// the LWW timestamp of the write in cluster-clock microseconds.
+pub type StoredObject = (Vec<Vec<u8>>, i64, String, i64);
+/// One listing entry: key, size, ETag, and the write's LWW timestamp in
+/// cluster-clock microseconds.
+pub type ListedObject = (String, i64, String, i64);
 use crate::db::{Policy, REPLICATION_STUCK_ATTEMPTS, ReplicationEntry};
 use crate::hashing::prefix_key_range;
 
@@ -77,6 +84,15 @@ pub enum Fact {
         secret_key: String,
         policy: serde_json::Value,
     },
+    /// Sets one named setting of a bucket, such as `versioning` or `lifecycle`.
+    /// Each (bucket, setting) pair is its own LWW register, so changes to
+    /// different settings at different sites do not overwrite each other.
+    /// `value: None` clears the setting.
+    BucketSetting {
+        bucket: String,
+        setting: String,
+        value: Option<String>,
+    },
 }
 
 impl Fact {
@@ -86,8 +102,20 @@ impl Fact {
             Fact::ObjectDelete { .. } => "object_delete",
             Fact::BlockAnnounce { .. } => "block_announce",
             Fact::UserPut { .. } => "user_put",
+            Fact::BucketSetting { .. } => "bucket_setting",
         }
     }
+}
+
+/// Outcome of one `purge_tombstones` pass.
+#[derive(Debug)]
+pub struct PurgeReport {
+    /// Rows deleted.
+    pub purged: u64,
+    /// Rows with a timestamp below this were eligible. 0 means nothing was.
+    pub cutoff: i64,
+    /// A peer this node has never caught up with, which blocked the purge.
+    pub blocked_by: Option<String>,
 }
 
 /// A fact as served to peers: its origin-local sequence number, its LWW timestamp,
@@ -181,6 +209,7 @@ impl Store {
                 SELECT COALESCE(MAX(ts), 0) AS m FROM fact_log
                 UNION ALL SELECT COALESCE(MAX(updated_at), 0) FROM objects
                 UNION ALL SELECT COALESCE(MAX(updated_at), 0) FROM users
+                UNION ALL SELECT COALESCE(MAX(updated_at), 0) FROM bucket_settings
             )",
             [],
             |row| row.get(0),
@@ -294,6 +323,17 @@ impl Store {
                 peer_location_id TEXT PRIMARY KEY,
                 last_seq         INTEGER NOT NULL
             );
+
+            -- Per-bucket settings, one row per (bucket, setting). Each row is an
+            -- LWW register. A cleared setting keeps its row with value NULL so
+            -- an older write that arrives later does not bring it back.
+            CREATE TABLE IF NOT EXISTS bucket_settings (
+                bucket     TEXT NOT NULL,
+                setting    TEXT NOT NULL,
+                value      TEXT,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (bucket, setting)
+            );
             "#,
         )?;
         // Best-effort migrations for stores created before these columns existed.
@@ -316,6 +356,13 @@ impl Store {
         );
         let _ = conn.execute(
             "ALTER TABLE parts ADD COLUMN checksums TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        // Cluster-clock micros at which this node last held every fact the peer
+        // had. 0 = never. Tombstone purge waits for every peer to pass a
+        // tombstone's timestamp.
+        let _ = conn.execute(
+            "ALTER TABLE replication_cursors ADD COLUMN caught_up_at INTEGER NOT NULL DEFAULT 0",
             [],
         );
         Ok(())
@@ -562,15 +609,11 @@ impl Store {
         Ok(())
     }
 
-    pub async fn get_object(
-        &self,
-        bucket: &str,
-        key: &str,
-    ) -> Result<Option<(Vec<Vec<u8>>, i64, String)>> {
+    pub async fn get_object(&self, bucket: &str, key: &str) -> Result<Option<StoredObject>> {
         let conn = self.conn.lock().unwrap();
         let row = conn
             .query_row(
-                "SELECT blocks, size, etag FROM objects
+                "SELECT blocks, size, etag, updated_at FROM objects
                  WHERE bucket = ?1 AND key = ?2 AND deleted = 0",
                 params![bucket, key],
                 |r| {
@@ -578,11 +621,12 @@ impl Store {
                         r.get::<_, Vec<u8>>(0)?,
                         r.get::<_, i64>(1)?,
                         r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
                     ))
                 },
             )
             .optional()?;
-        Ok(row.map(|(raw, size, etag)| (Self::decode_blocks(&raw), size, etag)))
+        Ok(row.map(|(raw, size, etag, ts)| (Self::decode_blocks(&raw), size, etag, ts)))
     }
 
     /// LWW delete: writes a tombstone (deleted=1) stamped with the current time
@@ -617,7 +661,7 @@ impl Store {
         after: Option<&str>,
         prefix: Option<&str>,
         page_size: usize,
-    ) -> Result<(Vec<(String, i64, String)>, bool)> {
+    ) -> Result<(Vec<ListedObject>, bool)> {
         let prefix_range: Option<(String, Option<String>)> = prefix.map(prefix_key_range);
         // Lower bound: the larger of `after` (exclusive) and the prefix lower
         // (inclusive). We use a single ">" query with a synthesized exclusive
@@ -626,7 +670,7 @@ impl Store {
 
         let conn = self.conn.lock().unwrap();
         // Build the query by cases so bound params stay parameterized.
-        let mut rows: Vec<(String, i64, String)> = Vec::new();
+        let mut rows: Vec<ListedObject> = Vec::new();
         {
             let lower = prefix_range.as_ref().map(|(l, _)| l.clone());
             let upper = prefix_range.as_ref().and_then(|(_, u)| u.clone());
@@ -637,7 +681,7 @@ impl Store {
             // SQLite has no "key >= ?" mixing here, so handle inclusivity via the
             // query text.
             let mut sql = String::from(
-                "SELECT key, size, etag FROM objects WHERE bucket = ?1 AND deleted = 0",
+                "SELECT key, size, etag, updated_at FROM objects WHERE bucket = ?1 AND deleted = 0",
             );
             // params: 1=bucket, then appended in order.
             let mut idx = 2;
@@ -676,6 +720,7 @@ impl Store {
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
                 ))
             })?;
             for row in mapped {
@@ -1131,6 +1176,91 @@ impl Store {
         Ok(())
     }
 
+    /// Records that this node held every fact `peer` had as of `at`
+    /// (cluster-clock micros). Never moves backward.
+    pub async fn set_caught_up(&self, peer: &str, at: i64) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO replication_cursors (peer_location_id, last_seq, caught_up_at)
+             VALUES (?1, 0, ?2)
+             ON CONFLICT(peer_location_id) DO UPDATE SET caught_up_at = excluded.caught_up_at
+             WHERE excluded.caught_up_at > replication_cursors.caught_up_at",
+            params![peer, at],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes object tombstones and cleared bucket settings that no peer can
+    /// still contradict.
+    ///
+    /// A tombstone exists so that an older put arriving later does not bring
+    /// the object back. Peers only send their own writes, and each peer's
+    /// writes get increasing timestamps. So once this node has caught up with
+    /// a peer at time T, every put that peer can still send has a timestamp
+    /// after T, minus clock skew. The cutoff is the earliest catch-up time
+    /// across all known peers, minus `margin_micros` for skew. Any peer that
+    /// has never been caught up with blocks the purge entirely.
+    ///
+    /// Peers still receive the delete itself, because the fact log is not
+    /// purged.
+    pub async fn purge_tombstones(&self, margin_micros: i64) -> Result<PurgeReport> {
+        const BATCH: i64 = 1000;
+        let (cutoff, blocked_by) = {
+            let conn = self.conn.lock().unwrap();
+            let mut stmt = conn.prepare(
+                "SELECT n.location_id, COALESCE(c.caught_up_at, 0)
+                 FROM nodes n
+                 LEFT JOIN replication_cursors c ON c.peer_location_id = n.location_id
+                 WHERE n.location_id != ?1
+                 ORDER BY 2 ASC, 1 ASC LIMIT 1",
+            )?;
+            let earliest = stmt
+                .query_row(params![self.local_location_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .optional()?;
+            match earliest {
+                // No peers: nothing else can send an older put.
+                None => (self.now_micros() - margin_micros, None),
+                Some((peer, 0)) => (0, Some(peer)),
+                Some((peer, at)) => (at - margin_micros, Some(peer)),
+            }
+        };
+        let mut purged = 0u64;
+        if cutoff > 0 {
+            // Delete in batches, releasing the lock between them, so a large
+            // purge does not hold up requests.
+            loop {
+                let n = {
+                    let conn = self.conn.lock().unwrap();
+                    let objects = conn.execute(
+                        "DELETE FROM objects WHERE rowid IN (
+                            SELECT rowid FROM objects
+                            WHERE deleted = 1 AND updated_at < ?1 LIMIT ?2)",
+                        params![cutoff, BATCH],
+                    )?;
+                    let settings = conn.execute(
+                        "DELETE FROM bucket_settings WHERE rowid IN (
+                            SELECT rowid FROM bucket_settings
+                            WHERE value IS NULL AND updated_at < ?1 LIMIT ?2)",
+                        params![cutoff, BATCH],
+                    )?;
+                    objects + settings
+                };
+                purged += n as u64;
+                if n == 0 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(PurgeReport {
+            purged,
+            cutoff,
+            blocked_by: if cutoff > 0 { None } else { blocked_by },
+        })
+    }
+
     /// Applies a peer-originated fact with LWW merge. Does NOT append to our own
     /// fact_log (each site pulls from every other site directly, so re-logging
     /// would fan out duplicates). For an announcement of a block we don't yet
@@ -1201,6 +1331,14 @@ impl Store {
                 let policy_json = serde_json::to_string(policy)?;
                 let conn = self.conn.lock().unwrap();
                 Self::put_user_row(&conn, access_key, secret_key, &policy_json, ts)?;
+            }
+            Fact::BucketSetting {
+                bucket,
+                setting,
+                value,
+            } => {
+                let conn = self.conn.lock().unwrap();
+                Self::put_bucket_setting_row(&conn, bucket, setting, value.as_deref(), ts)?;
             }
         }
         Ok(())
@@ -1297,6 +1435,91 @@ impl Store {
             params![access_key, secret_key, policy_json, ts],
         )?;
         Ok(())
+    }
+
+    // ── bucket settings ──────────────────────────────────────────────────────
+
+    /// LWW upsert of one bucket setting (no fact logged). The row changes only
+    /// when the incoming timestamp is newer. When two writes have the same
+    /// timestamp, the one with the larger value is kept (NULL counts as the
+    /// smallest), so every site ends with the same row regardless of order.
+    fn put_bucket_setting_row(
+        conn: &Connection,
+        bucket: &str,
+        setting: &str,
+        value: Option<&str>,
+        ts: i64,
+    ) -> Result<()> {
+        conn.execute(
+            "INSERT INTO bucket_settings (bucket, setting, value, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(bucket, setting) DO UPDATE SET
+                value = excluded.value, updated_at = excluded.updated_at
+             WHERE excluded.updated_at > bucket_settings.updated_at
+                OR (excluded.updated_at = bucket_settings.updated_at
+                    AND COALESCE(excluded.value, '') > COALESCE(bucket_settings.value, ''))",
+            params![bucket, setting, value, ts],
+        )?;
+        Ok(())
+    }
+
+    /// Sets (or with `None`, clears) one bucket setting at the current time and
+    /// logs a `BucketSetting` fact so peers apply the same change.
+    // Unused until the lifecycle configuration API is added.
+    #[allow(dead_code)]
+    pub async fn set_bucket_setting(
+        &self,
+        bucket: &str,
+        setting: &str,
+        value: Option<&str>,
+    ) -> Result<()> {
+        let ts = self.now_micros();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        Self::put_bucket_setting_row(&tx, bucket, setting, value, ts)?;
+        Self::append_fact_tx(
+            &tx,
+            ts,
+            &Fact::BucketSetting {
+                bucket: bucket.to_string(),
+                setting: setting.to_string(),
+                value: value.map(str::to_string),
+            },
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns the current value of one bucket setting, or `None` when it was
+    /// never set or has been cleared.
+    // Unused until the lifecycle configuration API is added.
+    #[allow(dead_code)]
+    pub async fn get_bucket_setting(&self, bucket: &str, setting: &str) -> Result<Option<String>> {
+        let conn = self.conn.lock().unwrap();
+        let value = conn
+            .query_row(
+                "SELECT value FROM bucket_settings WHERE bucket = ?1 AND setting = ?2",
+                params![bucket, setting],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?;
+        Ok(value.flatten())
+    }
+
+    /// Returns every bucket that currently has `setting` set, with its value.
+    /// The lifecycle worker uses this to find buckets with rules.
+    // Unused until the lifecycle configuration API is added.
+    #[allow(dead_code)]
+    pub async fn buckets_with_setting(&self, setting: &str) -> Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT bucket, value FROM bucket_settings
+             WHERE setting = ?1 AND value IS NOT NULL ORDER BY bucket",
+        )?;
+        let rows = stmt.query_map(params![setting], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
     pub async fn get_user(&self, access_key: &str) -> Result<Option<(String, Policy)>> {
@@ -1515,14 +1738,193 @@ mod tests {
                 .unwrap();
         }
         let (page, truncated) = s.list_objects("b", None, None, 3).await.unwrap();
-        let keys: Vec<_> = page.iter().map(|(k, _, _)| k.clone()).collect();
+        let keys: Vec<_> = page.iter().map(|(k, ..)| k.clone()).collect();
         assert_eq!(keys, vec!["a", "b", "c"]);
         assert!(truncated);
 
         let (page2, truncated2) = s.list_objects("b", Some("c"), None, 3).await.unwrap();
-        let keys2: Vec<_> = page2.iter().map(|(k, _, _)| k.clone()).collect();
+        let keys2: Vec<_> = page2.iter().map(|(k, ..)| k.clone()).collect();
         assert_eq!(keys2, vec!["d", "e"]);
         assert!(!truncated2);
+    }
+
+    #[tokio::test]
+    async fn get_and_list_return_the_write_timestamp() {
+        let s = store().await;
+        s.insert_object("b", 0, "k", vec![h(1)], 1, "e")
+            .await
+            .unwrap();
+        let (_, _, _, got_ts) = s.get_object("b", "k").await.unwrap().unwrap();
+        let (page, _) = s.list_objects("b", None, None, 10).await.unwrap();
+        assert!(got_ts > 0);
+        assert_eq!(page[0].3, got_ts);
+        // The timestamp is the stored write time, so it does not change between reads.
+        let (_, _, _, again) = s.get_object("b", "k").await.unwrap().unwrap();
+        assert_eq!(again, got_ts);
+    }
+
+    #[tokio::test]
+    async fn bucket_settings_replicate_independently_per_setting() {
+        let a = store_with("a", 0).await;
+        let b = store_with("b", 0).await;
+        a.set_bucket_setting("bkt", "versioning", Some("enabled"))
+            .await
+            .unwrap();
+        b.set_bucket_setting("bkt", "lifecycle", Some("{}"))
+            .await
+            .unwrap();
+        pump(&a, &b).await;
+        pump(&b, &a).await;
+        for s in [&a, &b] {
+            assert_eq!(
+                s.get_bucket_setting("bkt", "versioning")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("enabled")
+            );
+            assert_eq!(
+                s.get_bucket_setting("bkt", "lifecycle")
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("{}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bucket_setting_clear_is_lww_and_not_undone_by_older_write() {
+        let a = store_with("a", 0).await;
+        let b = store_with("b", 0).await;
+        a.set_bucket_setting("bkt", "lifecycle", Some("old"))
+            .await
+            .unwrap();
+        // b clears the setting later than a's write, then receives a's older write.
+        b.set_bucket_setting("bkt", "lifecycle", None)
+            .await
+            .unwrap();
+        pump(&a, &b).await;
+        pump(&b, &a).await;
+        for s in [&a, &b] {
+            assert_eq!(
+                s.get_bucket_setting("bkt", "lifecycle").await.unwrap(),
+                None
+            );
+            assert!(
+                s.buckets_with_setting("lifecycle")
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bucket_setting_equal_timestamps_converge() {
+        let a = store().await;
+        let b = store().await;
+        let rec = |v: &str| FactRecord {
+            seq: 1,
+            ts: 1000,
+            fact: Fact::BucketSetting {
+                bucket: "bkt".into(),
+                setting: "lifecycle".into(),
+                value: Some(v.into()),
+            },
+        };
+        a.apply_fact(&rec("x")).await.unwrap();
+        a.apply_fact(&rec("y")).await.unwrap();
+        b.apply_fact(&rec("y")).await.unwrap();
+        b.apply_fact(&rec("x")).await.unwrap();
+        assert_eq!(
+            a.get_bucket_setting("bkt", "lifecycle")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("y")
+        );
+        assert_eq!(
+            b.get_bucket_setting("bkt", "lifecycle")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("y")
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_waits_for_every_peer_to_catch_up() {
+        let a = store_with("a", 0).await;
+        a.record_peer("b", "http://b").await.unwrap();
+        a.insert_object("bkt", 0, "k", vec![h(1)], 1, "e")
+            .await
+            .unwrap();
+        a.delete_object("bkt", "k").await.unwrap();
+        let deleted_at = tombstone_ts(&a, "k");
+
+        // Never caught up with b: nothing is purged.
+        let r = a.purge_tombstones(0).await.unwrap();
+        assert_eq!(r.purged, 0);
+        assert_eq!(r.blocked_by.as_deref(), Some("b"));
+
+        // Caught up with b only before the delete: still kept.
+        a.set_caught_up("b", deleted_at - 1).await.unwrap();
+        assert_eq!(a.purge_tombstones(0).await.unwrap().purged, 0);
+
+        // Caught up after the delete, but within the margin: still kept.
+        a.set_caught_up("b", deleted_at + 10).await.unwrap();
+        assert_eq!(a.purge_tombstones(100).await.unwrap().purged, 0);
+
+        // Caught up past the delete plus the margin: purged.
+        a.set_caught_up("b", deleted_at + 1000).await.unwrap();
+        assert_eq!(a.purge_tombstones(100).await.unwrap().purged, 1);
+        assert_eq!(tombstone_count(&a), 0);
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_live_objects_and_newer_tombstones() {
+        let a = store_with("a", 0).await;
+        a.record_peer("b", "http://b").await.unwrap();
+        a.insert_object("bkt", 0, "live", vec![h(1)], 1, "e")
+            .await
+            .unwrap();
+        a.insert_object("bkt", 0, "old", vec![h(1)], 1, "e")
+            .await
+            .unwrap();
+        a.delete_object("bkt", "old").await.unwrap();
+        let cutoff_point = tombstone_ts(&a, "old") + 1;
+        a.insert_object("bkt", 0, "new", vec![h(1)], 1, "e")
+            .await
+            .unwrap();
+        a.delete_object("bkt", "new").await.unwrap();
+        a.set_caught_up("b", cutoff_point).await.unwrap();
+
+        assert_eq!(a.purge_tombstones(0).await.unwrap().purged, 1);
+        assert!(a.get_object("bkt", "live").await.unwrap().is_some());
+        assert_eq!(tombstone_count(&a), 1);
+    }
+
+    fn tombstone_ts(s: &Store, key: &str) -> i64 {
+        s.conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT updated_at FROM objects WHERE key = ?1 AND deleted = 1",
+                params![key],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
+    fn tombstone_count(s: &Store) -> i64 {
+        s.conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM objects WHERE deleted = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
     }
 
     #[tokio::test]
@@ -1534,7 +1936,7 @@ mod tests {
                 .unwrap();
         }
         let (page, _) = s.list_objects("b", None, Some("app/"), 10).await.unwrap();
-        let keys: Vec<_> = page.iter().map(|(k, _, _)| k.clone()).collect();
+        let keys: Vec<_> = page.iter().map(|(k, ..)| k.clone()).collect();
         assert_eq!(keys, vec!["app/1", "app/2"]);
     }
 

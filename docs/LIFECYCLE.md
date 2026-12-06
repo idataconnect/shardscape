@@ -17,7 +17,7 @@ multi-site store:
 | `NoncurrentVersionExpiration`, `ExpiredObjectDeleteMarker` | After versioning | See [VERSIONING.md](VERSIONING.md). |
 | `Transition`, `NoncurrentVersionTransition` | No | There is one storage class. |
 
-**Decision needed:** For rules that contain a `Transition`, the proposal is to
+**Decided:** For rules that contain a `Transition`, Shardscape will
 reject the whole configuration with `InvalidRequest` and a message naming the
 unsupported action. Accepting and ignoring transitions would let a client
 believe data had moved when it had not. Terraform and similar tools will then
@@ -27,10 +27,10 @@ fail on such configs, which is the visible outcome we want.
 
 These are shared with the versioning plan and described there:
 
-1. The `buckets` table and `Fact::BucketSetting`. Lifecycle stores its rules
-   as JSON in `buckets.lifecycle` with its own LWW timestamp.
-2. Real `LastModified` from the stored `updated_at`.
-3. Tombstone purge. Expiration turns objects into tombstones, so without a
+1. The `bucket_settings` table and `Fact::BucketSetting` (done). Lifecycle
+   stores its rules as JSON under the setting name `lifecycle`.
+2. Real `LastModified` from the stored `updated_at` (done).
+3. Tombstone purge (done). Expiration turns objects into tombstones, so without a
    purge the `objects` table grows with every expired object.
 
 One extra column is needed for multipart aborts:

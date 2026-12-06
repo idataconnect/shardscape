@@ -169,6 +169,11 @@ struct ClusterConfigResponse {
 const FACT_SYNC_BATCH: i64 = 500;
 /// How often the fact-sync task pulls new facts from each live peer.
 const FACT_SYNC_INTERVAL_SECS: u64 = 10;
+/// How often the tombstone purge runs.
+const TOMBSTONE_PURGE_INTERVAL_SECS: u64 = 3600;
+/// A tombstone is purged only if it is older than every peer's catch-up time
+/// by at least this much (one hour). This absorbs clock skew between sites.
+const TOMBSTONE_PURGE_MARGIN_MICROS: i64 = 3_600_000_000;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -407,6 +412,30 @@ async fn run_server(
             tokio::time::sleep(interval).await;
             if let Err(e) = gc_backend.reap_orphaned_blocks().await {
                 error!("GC Reap error: {}", e);
+            }
+        }
+    });
+
+    // 3b. Tombstone purge: removes delete tombstones that every peer has
+    //     already synced past, so the objects table does not grow forever.
+    let purge_db = db.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(TOMBSTONE_PURGE_INTERVAL_SECS)).await;
+            match purge_db
+                .purge_tombstones(TOMBSTONE_PURGE_MARGIN_MICROS)
+                .await
+            {
+                Ok(report) if report.purged > 0 => info!(
+                    "Tombstone purge: removed {} row(s) older than {}",
+                    report.purged, report.cutoff
+                ),
+                Ok(report) => {
+                    if let Some(peer) = report.blocked_by {
+                        tracing::debug!("Tombstone purge: waiting on peer {peer} to catch up");
+                    }
+                }
+                Err(e) => error!("Tombstone purge error: {e}"),
             }
         }
     });
@@ -830,7 +859,7 @@ async fn noise_get_facts(
     secret: &str,
     private_key: &[u8],
     psk: &[u8; 32],
-) -> anyhow::Result<Vec<store::FactRecord>> {
+) -> anyhow::Result<FactPage> {
     let noise_stream = noise_connect(peer_url, private_key, psk).await?;
     let io = hyper_util::rt::TokioIo::new(noise_stream);
     let host = peer_url
@@ -859,13 +888,53 @@ async fn noise_get_facts(
         let body = http_body_util::BodyExt::collect(res.into_body())
             .await?
             .to_bytes();
-        let facts: Vec<store::FactRecord> = serde_json::from_slice(&body)?;
-        Ok::<_, anyhow::Error>(facts)
+        let raw: Vec<serde_json::Value> = serde_json::from_slice(&body)?;
+        Ok::<_, anyhow::Error>(decode_fact_page(raw, host))
     })
     .await
     .map_err(|_| {
         anyhow::anyhow!("Fact pull from {host} timed out after {PEER_REQUEST_TIMEOUT:?}")
     })?
+}
+
+/// Decodes a page of facts, stopping before the first record this node cannot
+/// decode (for example a fact kind added in a newer version). The caller only
+/// advances its cursor past facts it received, so the undecodable fact is
+/// fetched again on every pass and is applied once this node is upgraded.
+///
+/// Returns the decoded facts and the number of records the peer sent, so the
+/// caller can tell a short page (the peer has nothing more) from a page that
+/// was cut short by an undecodable fact.
+fn decode_fact_page(raw: Vec<serde_json::Value>, peer: &str) -> FactPage {
+    let sent = raw.len();
+    let mut facts = Vec::with_capacity(sent);
+    for value in raw {
+        match serde_json::from_value::<store::FactRecord>(value) {
+            Ok(f) => facts.push(f),
+            Err(e) => {
+                warn!("Fact sync: stopping at a fact from {peer} this node cannot decode: {e}");
+                break;
+            }
+        }
+    }
+    FactPage { facts, sent }
+}
+
+/// One page of facts pulled from a peer.
+struct FactPage {
+    /// The facts this node decoded, in order.
+    facts: Vec<store::FactRecord>,
+    /// How many records the peer sent. Larger than `facts.len()` when decoding
+    /// stopped at a fact this node does not understand.
+    sent: usize,
+}
+
+impl FactPage {
+    /// True when the peer sent fewer records than a full page and this node
+    /// decoded all of them, which means it now holds every fact the peer had.
+    fn caught_up(&self) -> bool {
+        (self.sent as i64) < FACT_SYNC_BATCH && self.facts.len() == self.sent
+    }
 }
 
 /// Pulls and applies new facts from every live peer once. Per-peer failures are
@@ -887,17 +956,26 @@ async fn sync_facts_once(
                     break;
                 }
             };
-            let facts = match noise_get_facts(&peer_url, after, secret, private_key, psk).await {
-                Ok(f) => {
+            // Taken before the request: every fact the peer writes after it
+            // serves this page has a timestamp later than this, give or take
+            // clock skew. Tombstone purge relies on that.
+            let requested_at = db.clock.now_micros();
+            let page = match noise_get_facts(&peer_url, after, secret, private_key, psk).await {
+                Ok(p) => {
                     peer_link_ok(&peer_id);
-                    f
+                    p
                 }
                 Err(e) => {
                     peer_link_failed(&peer_id, "fact sync", e);
                     break;
                 }
             };
+            let caught_up = page.caught_up();
+            let facts = page.facts;
             if facts.is_empty() {
+                if caught_up {
+                    record_caught_up(db, &peer_id, requested_at).await;
+                }
                 break;
             }
             let mut max_seq = after;
@@ -921,10 +999,21 @@ async fn sync_facts_once(
                 "Fact sync: applied {applied} fact(s) from {peer_id} (cursor → {max_seq})"
             );
             // A short page means we've caught up; a full page means keep draining.
+            if caught_up {
+                record_caught_up(db, &peer_id, requested_at).await;
+                break;
+            }
             if (facts.len() as i64) < FACT_SYNC_BATCH {
                 break;
             }
         }
+    }
+}
+
+/// Records that this node held every fact `peer_id` had as of `requested_at`.
+async fn record_caught_up(db: &db::Db, peer_id: &str, requested_at: i64) {
+    if let Err(e) = db.set_caught_up(peer_id, requested_at).await {
+        warn!("Fact sync: recording catch-up time for {peer_id} failed: {e}");
     }
 }
 
@@ -1524,6 +1613,23 @@ spec:
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn fact_page_stops_before_unknown_fact_kind() {
+        let raw: Vec<serde_json::Value> = serde_json::from_str(
+            r#"[
+                {"seq": 1, "ts": 10, "kind": "ObjectDelete", "data": {"bucket": "b", "key": "k"}},
+                {"seq": 2, "ts": 11, "kind": "FromTheFuture", "data": {}},
+                {"seq": 3, "ts": 12, "kind": "ObjectDelete", "data": {"bucket": "b", "key": "j"}}
+            ]"#,
+        )
+        .unwrap();
+        let page = decode_fact_page(raw, "peer");
+        assert_eq!(page.facts.len(), 1);
+        assert_eq!(page.facts[0].seq, 1);
+        assert_eq!(page.sent, 3);
+        assert!(!page.caught_up());
+    }
 
     #[test]
     fn render_k8s_uses_site_and_ports_from_config() {
